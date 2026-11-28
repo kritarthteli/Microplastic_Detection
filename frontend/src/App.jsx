@@ -1,20 +1,22 @@
-import { useState, useCallback } from "react";
+import React, { useState, useCallback } from "react";
 import Navbar from "./components/Navbar";
+import HeroSection from "./components/HeroSection";
 import UploadZone from "./components/UploadZone";
 import ImagePreview from "./components/ImagePreview";
 import RunInferenceButton from "./components/RunInferenceButton";
 import ResultsViewer from "./components/ResultsViewer";
 import MetricsBar from "./components/MetricsBar";
 import DetectionLog from "./components/DetectionLog";
+import Footer from "./components/Footer";
 
-// App state shape
+// Initial application state
 const INITIAL_STATE = {
   uploadedFile: null,       // File object
-  previewUrl: null,         // local object URL for thumbnail
+  previewUrl: null,         // Object URL for local image preview
   status: "idle",           // "idle" | "loading" | "done" | "error"
-  resultImageUrl: null,     // annotated image URL
+  resultImageUrl: null,     // Base64 annotated image returned by YOLOv8 backend
   metrics: null,            // { particlesDetected, fibersDetected, fragmentsDetected, avgConfidence, inferenceTime, modelVersion }
-  detections: null,         // Array of individual detection objects
+  detections: null,         // Individual detection objects array
   errorMessage: null,
 };
 
@@ -26,7 +28,7 @@ export default function App() {
   // ------------------------------------------------------------------ //
 
   const handleFileSelect = useCallback((file) => {
-    // Revoke old preview URL if any
+    // Revoke previous preview URL to avoid memory leak
     if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
 
     const previewUrl = URL.createObjectURL(file);
@@ -36,6 +38,14 @@ export default function App() {
       previewUrl,
     });
   }, [state.previewUrl]);
+
+  const handleRemoveFile = useCallback(() => {
+    if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
+    if (state.resultImageUrl && state.resultImageUrl.startsWith("blob:")) {
+      URL.revokeObjectURL(state.resultImageUrl);
+    }
+    setState(INITIAL_STATE);
+  }, [state.previewUrl, state.resultImageUrl]);
 
   const handleRunInference = useCallback(async () => {
     if (!state.uploadedFile || state.status === "loading") return;
@@ -53,16 +63,41 @@ export default function App() {
       const formData = new FormData();
       formData.append("file", state.uploadedFile);
 
-      const response = await fetch("http://localhost:5000/predict", {
-        method: "POST",
-        body: formData,
-      });
+      // Attempt prediction from standard local Flask backend endpoint
+      let response;
+      try {
+        response = await fetch("http://127.0.0.1:5000/predict", {
+          method: "POST",
+          body: formData,
+        });
+      } catch {
+        // Fallback to localhost in case 127.0.0.1 binding differs on host machine
+        response = await fetch("http://localhost:5000/predict", {
+          method: "POST",
+          body: formData,
+        });
+      }
 
-      if (!response.ok) throw new Error("Failed to connect to Python backend");
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => "");
+        throw new Error(
+          errorText || `Backend responded with HTTP status ${response.status}`
+        );
+      }
+
       const data = await response.json();
 
-      const avgConf = data.detections.length
-        ? Math.round((data.detections.reduce((sum, det) => sum + det.confidence, 0) / data.detections.length) * 100)
+      if (data.error) {
+        throw new Error(data.error);
+      }
+
+      const detectionsList = Array.isArray(data.detections) ? data.detections : [];
+      const avgConf = detectionsList.length
+        ? Math.round(
+            (detectionsList.reduce((sum, det) => sum + (det.confidence || 0), 0) /
+              detectionsList.length) *
+              100
+          )
         : 0;
 
       setState((prev) => ({
@@ -70,245 +105,221 @@ export default function App() {
         status: "done",
         resultImageUrl: data.annotated_image,
         metrics: {
-          particlesDetected: data.particle_count,
-          fibersDetected: data.fibers_count,
-          fragmentsDetected: data.fragments_count,
+          particlesDetected: data.particle_count ?? detectionsList.length,
+          fibersDetected: data.fibers_count ?? 0,
+          fragmentsDetected: data.fragments_count ?? 0,
           avgConfidence: avgConf,
-          inferenceTime: data.inference_time,
+          inferenceTime: data.inference_time ?? 0,
           modelVersion: "YOLOv8s (V2)",
         },
-        detections: data.detections,
+        detections: detectionsList,
       }));
     } catch (err) {
-      console.error("[Inference Error]", err);
+      console.error("[Inference Pipeline Error]", err);
       setState((prev) => ({
         ...prev,
         status: "error",
-        errorMessage: err.message ?? "An unknown error occurred.",
+        errorMessage:
+          err.message ||
+          "Unable to connect to Flask backend at http://127.0.0.1:5000. Ensure the Python server is running.",
       }));
     }
   }, [state.uploadedFile, state.status]);
 
-  const handleReset = () => {
-    if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
-    if (state.resultImageUrl && state.resultImageUrl.startsWith("blob:"))
-      URL.revokeObjectURL(state.resultImageUrl);
-    setState(INITIAL_STATE);
-  };
+  const handleReset = useCallback(() => {
+    handleRemoveFile();
+  }, [handleRemoveFile]);
 
   const handleExport = useCallback(() => {
     if (!state.detections || state.detections.length === 0) return;
 
-    // Create CSV headers
-    const csvRows = ["ID,Class,Confidence,BoundingBox"];
+    // Create CSV rows conforming to scientific report format
+    const csvRows = ["ID,Class,Confidence,Coordinates"];
 
-    // Add data rows
     state.detections.forEach((det, idx) => {
-      const id = String(idx + 1).padStart(2, '0');
-      // Wrap coordinates in quotes so the commas don't break the CSV columns
-      csvRows.push(`${id},${det.class},${det.confidence},"${det.coordinates.join(', ')}"`);
+      const id = String(idx + 1).padStart(2, "0");
+      const coordStr = det.coordinates
+        ? det.coordinates.map((c) => Math.round(c)).join("; ")
+        : "";
+      csvRows.push(`${id},${det.class || "Microplastic"},${(det.confidence || 0).toFixed(4)},"${coordStr}"`);
     });
 
-    // Trigger the download
-    const blob = new Blob([csvRows.join('\n')], { type: 'text/csv' });
+    const blob = new Blob([csvRows.join("\n")], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
+    const link = document.createElement("a");
     link.href = url;
-    link.download = 'microplastic_analysis_report.csv';
+    link.download = `microplastic_specimen_report_${Date.now()}.csv`;
     link.click();
-
     URL.revokeObjectURL(url);
   }, [state.detections]);
 
-  // ------------------------------------------------------------------ //
-  // Derived values
-  // ------------------------------------------------------------------ //
+  // Derived state
   const isLoading = state.status === "loading";
   const hasResult = state.status === "done";
   const hasError = state.status === "error";
   const hasFile = Boolean(state.uploadedFile);
 
-  // ------------------------------------------------------------------ //
-  // Render
-  // ------------------------------------------------------------------ //
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col">
+    <div className="min-h-screen bg-[#97926C] text-[#C4DAE8] flex flex-col font-sans selection:bg-[#FEEFB8] selection:text-[#432F2E]">
+      {/* Top Navigation */}
       <Navbar />
 
-      {/* Page body */}
-      <main className="flex-1 max-w-7xl mx-auto w-full px-4 sm:px-6 py-8">
+      {/* Main Container */}
+      <main className="flex-1 max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 py-8">
+        
+        {/* Hero Section */}
+        <HeroSection onReset={handleReset} hasFile={hasFile} />
 
-        {/* ── Page title row ──────────────────────────────────────── */}
-        <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 mb-8">
-          <div>
-            <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
-              Detection Workspace
-            </h1>
-            <p className="text-sm text-slate-500 mt-1">
-              Upload a microscopy image of a water sample to identify and
-              classify microplastic particles.
-            </p>
-          </div>
+        {/* ── Two-Column Detection Workspace ──────────────────────── */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 sm:gap-8 items-start">
+          
+          {/* ── LEFT PANEL: 01 / Sample Input ── */}
+          <section className="rounded-2xl border border-[#C4DAE8]/25 bg-[#432F2E] p-6 shadow-xl relative overflow-hidden">
+            {/* Subtle technical background grid */}
+            <div className="absolute inset-0 scientific-grid opacity-20 pointer-events-none" />
 
-          {/* Reset button — only shown when there's something to clear */}
-          {hasFile && (
-            <button
-              onClick={handleReset}
-              className="
-                self-start sm:self-auto
-                flex items-center gap-1.5 text-xs font-medium text-slate-500
-                border border-slate-200 bg-white rounded-lg px-3 py-2
-                hover:border-slate-300 hover:text-slate-700 transition-colors
-              "
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className="w-3.5 h-3.5"
-              >
-                <polyline points="1 4 1 10 7 10" />
-                <path d="M3.51 15a9 9 0 1 0 .49-5.5" />
-              </svg>
-              New Analysis
-            </button>
-          )}
-        </div>
-
-        {/* ── Two-column workspace ─────────────────────────────────── */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-
-          {/* ── LEFT: Upload panel ── */}
-          <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
-            {/* Panel header */}
-            <div className="flex items-center justify-between mb-5">
+            {/* Panel Header */}
+            <div className="relative z-10 flex items-center justify-between pb-4 mb-5 border-b border-[#C4DAE8]/20">
               <div>
-                <h2 className="text-sm font-semibold text-slate-800 uppercase tracking-widest">
-                  Input Image
-                </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Water sample microscopy
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-mono font-bold text-[#FEEFB8]">
+                    01 /
+                  </span>
+                  <h2 className="text-sm font-bold text-[#FEEFB8] uppercase tracking-wider font-mono">
+                    Sample Input
+                  </h2>
+                </div>
+                <p className="text-xs text-[#C4DAE8]/75 mt-0.5 font-mono">
+                  Upload a microscopic water sample
                 </p>
               </div>
               <StepBadge step="01" />
             </div>
 
-            {/* Upload zone */}
-            <UploadZone onFileSelect={handleFileSelect} disabled={isLoading} />
+            {/* Upload Zone */}
+            <div className="relative z-10">
+              <UploadZone onFileSelect={handleFileSelect} disabled={isLoading} />
 
-            {/* Thumbnail preview of selected file */}
-            <ImagePreview file={state.uploadedFile} preview={state.previewUrl} />
+              {/* Selected File Preview */}
+              <ImagePreview
+                file={state.uploadedFile}
+                preview={state.previewUrl}
+                onRemove={handleRemoveFile}
+              />
 
-            {/* Error banner */}
-            {hasError && (
-              <div className="mt-4 flex items-start gap-2 p-3 bg-red-50 border border-red-200 rounded-lg">
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="#ef4444"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  className="w-4 h-4 flex-shrink-0 mt-0.5"
-                >
-                  <circle cx="12" cy="12" r="10" />
-                  <line x1="12" y1="8" x2="12" y2="12" />
-                  <line x1="12" y1="16" x2="12.01" y2="16" />
-                </svg>
-                <div>
-                  <p className="text-xs font-semibold text-red-700">
-                    Inference Failed
-                  </p>
-                  <p className="text-xs text-red-500 mt-0.5">
-                    {state.errorMessage}
-                  </p>
+              {/* Error Notice in strict 3-color palette */}
+              {hasError && (
+                <div className="mt-4 p-3.5 rounded-xl border border-[#FEEFB8] bg-[#432F2E] flex items-start gap-3">
+                  <div className="w-5 h-5 rounded-full bg-[#FEEFB8] text-[#432F2E] flex items-center justify-center font-bold text-xs flex-shrink-0 mt-0.5">
+                    !
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[#FEEFB8] font-mono uppercase tracking-wide">
+                      Pipeline Interruption
+                    </p>
+                    <p className="text-xs text-[#C4DAE8] mt-1 font-mono leading-relaxed">
+                      {state.errorMessage}
+                    </p>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            {/* CTA button */}
-            <RunInferenceButton
-              onClick={handleRunInference}
-              disabled={!hasFile}
-              loading={isLoading}
-            />
+              {/* Run Inference Action Button */}
+              <RunInferenceButton
+                onClick={handleRunInference}
+                disabled={!hasFile}
+                loading={isLoading}
+              />
 
-            {/* Help text */}
-            <p className="mt-3 text-xs text-slate-400 text-center">
-              {hasFile
-                ? "Click 'Run Inference' to start detection"
-                : "Select an image above to begin"}
-            </p>
+              {/* Context Guidance */}
+              <p className="mt-3 text-[11px] font-mono text-[#C4DAE8]/60 text-center">
+                {hasFile
+                  ? "Sample mounted. Click 'Run Neural Inference' to detect microplastics."
+                  : "Ingest a microscopy water sample image to begin automated analysis."}
+              </p>
+            </div>
           </section>
 
-          {/* ── RIGHT: Results panel ── */}
-          <section className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
-            <div className="flex items-start justify-between mb-5">
+          {/* ── RIGHT PANEL: 02 / Detection Analysis ── */}
+          <section className="rounded-2xl border border-[#C4DAE8]/25 bg-[#432F2E] p-6 shadow-xl relative overflow-hidden">
+            {/* Subtle technical background grid */}
+            <div className="absolute inset-0 scientific-grid opacity-20 pointer-events-none" />
+
+            {/* Panel Header */}
+            <div className="relative z-10 flex items-center justify-between pb-4 mb-5 border-b border-[#C4DAE8]/20">
               <div>
-                <h2 className="text-sm font-semibold text-slate-800 uppercase tracking-widest">
-                  Detection Output
-                </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  YOLOv8 annotated result
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-mono font-bold text-[#FEEFB8]">
+                    02 /
+                  </span>
+                  <h2 className="text-sm font-bold text-[#FEEFB8] uppercase tracking-wider font-mono">
+                    Detection Analysis
+                  </h2>
+                </div>
+                <p className="text-xs text-[#C4DAE8]/75 mt-0.5 font-mono">
+                  YOLOv8 annotated output &amp; bounding box telemetry
                 </p>
               </div>
-              <div className="flex items-center gap-3">
+
+              <div className="flex items-center gap-2.5">
                 {hasResult && state.detections?.length > 0 && (
                   <button
                     onClick={handleExport}
-                    className="flex items-center gap-1.5 text-xs font-medium text-teal-700 bg-teal-50 border border-teal-100 rounded-md px-2.5 py-1 hover:bg-teal-100 hover:border-teal-200 transition-colors"
+                    className="flex items-center gap-1.5 text-xs font-mono font-bold text-[#432F2E] bg-[#C4DAE8] hover:bg-[#FEEFB8] border border-[#C4DAE8] rounded-lg px-3 py-1.5 transition-colors cursor-pointer shadow-sm"
+                    title="Export Detection CSV Report"
                   >
-                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-3.5 h-3.5">
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      className="w-3.5 h-3.5"
+                    >
                       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                       <polyline points="7 10 12 15 17 10" />
                       <line x1="12" y1="15" x2="12" y2="3" />
                     </svg>
-                    Export
+                    <span>Export CSV</span>
                   </button>
                 )}
                 <StepBadge step="02" />
               </div>
             </div>
-            <ResultsViewer
-              resultImage={state.resultImageUrl}
-              loading={isLoading}
-            />
+
+            {/* Optical Detection Output Viewport */}
+            <div className="relative z-10">
+              <ResultsViewer
+                resultImage={state.resultImageUrl}
+                loading={isLoading}
+                error={hasError ? state.errorMessage : null}
+              />
+            </div>
           </section>
+
         </div>
 
-        {/* ── Metrics bar ─────────────────────────────────────────── */}
+        {/* ── Results & Telemetry Analytics Section ──────────────── */}
         <MetricsBar metrics={state.metrics} visible={hasResult} />
 
-        {/* ── Detection log table ──────────────────────────────────── */}
+        {/* ── Individual Detections Log Table ─────────────────────── */}
         <DetectionLog detections={state.detections} visible={hasResult} />
 
-        {/* ── Footer ──────────────────────────────────────────────── */}
-        <footer className="mt-16 pb-8 border-t border-slate-200 pt-6 flex flex-col sm:flex-row items-center justify-between gap-2">
-          <p className="text-xs text-slate-400">
-            Microplastic Detection System &mdash; Research Prototype
-          </p>
-          <p className="text-xs text-slate-400">
-            Powered by&nbsp;
-            <span className="font-medium text-slate-500">YOLOv8</span>
-            &nbsp;&amp;&nbsp;
-            <span className="font-medium text-slate-500">React + Vite</span>
-          </p>
-        </footer>
       </main>
+
+      {/* Footer */}
+      <Footer />
     </div>
   );
 }
 
-/** Small decorative step badge */
+/** Step indicator badge adhering strictly to 3 colors */
 function StepBadge({ step }) {
   return (
-    <span className="text-xs font-mono font-bold text-slate-300 border border-slate-200 rounded px-1.5 py-0.5">
-      {step}
+    <span className="text-[11px] font-mono font-bold text-[#FEEFB8] border border-[#C4DAE8]/40 bg-[#C4DAE8]/10 rounded-md px-2 py-0.5">
+      PHASE {step}
     </span>
   );
 }

@@ -86,7 +86,7 @@ async function drawMockAnnotations(imageObjectURL, detections) {
         const pct = Math.round(det.confidence * 100);
 
         // Box
-        ctx.strokeStyle = "#14b8a6";
+        ctx.strokeStyle = "#C4DAE8";
         ctx.lineWidth = 2;
         ctx.strokeRect(x, y, w, h);
 
@@ -94,11 +94,11 @@ async function drawMockAnnotations(imageObjectURL, detections) {
         const label = `${det.class} ${pct}%`;
         ctx.font = `bold ${Math.max(11, 13 * scaleX)}px Inter, sans-serif`;
         const textW = ctx.measureText(label).width;
-        ctx.fillStyle = "#14b8a6";
+        ctx.fillStyle = "#FEEFB8";
         ctx.fillRect(x, y - 20 * scaleY, textW + 8, 20 * scaleY);
 
         // Label text
-        ctx.fillStyle = "#fff";
+        ctx.fillStyle = "#432F2E";
         ctx.fillText(label, x + 4, y - 5 * scaleY);
       });
 
